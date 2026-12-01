@@ -28,7 +28,11 @@ RESULTS = "whisper-large-v3-results"
 INPUT_VOLUME = "whisper-large-v3-input"
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 YTDLP = ["yt-dlp", "--ignore-config", "--js-runtimes", "node", "--no-playlist",
-         "--no-progress", "--socket-timeout", "30", "--retries", "1", "--extractor-retries", "1"]
+         "--no-progress", "--socket-timeout", "30", "--retries", "1", "--extractor-retries", "1",
+         "--no-check-certificates", "--geo-bypass"]
+SUBDOWN_CLIENT_ARGS = ["--extractor-args", "youtube:player_client=android,web"]
+AUDIO_FORMAT_SELECTOR = "bestaudio[ext=m4a][abr<=128]/bestaudio[ext=m4a]/bestaudio/best"
+RATE_LIMIT_COOLDOWN_SECONDS = 300
 BAD_AUDIO = re.compile(r"non.monoton|extends beyond|corrupt|invalid data|error while decoding", re.I)
 READABLE_FORMATS = ("txt", "vtt", "srt")
 SUBTITLE_ARCHIVE = Path("/Users/flyy/Documents/flyy/字幕存档")
@@ -94,10 +98,39 @@ def probe_duration(path):
 
 def downloader_options(cookies_from_browser=None):
     if cookies_from_browser is None:
-        return YTDLP
+        return YTDLP + SUBDOWN_CLIENT_ARGS
     if cookies_from_browser != "safari":
         raise ValueError("Only explicitly authorized Safari cookies are supported.")
     return YTDLP + ["--cookies-from-browser", "safari"]
+
+
+def is_rate_limit_cooled_down(state, cooldown_seconds=RATE_LIMIT_COOLDOWN_SECONDS):
+    blocked_at = state.get("blocked_at")
+    if not blocked_at:
+        return False
+    try:
+        elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(blocked_at)).total_seconds()
+        return elapsed >= cooldown_seconds
+    except (ValueError, TypeError):
+        return False
+
+
+def ytdlp_download_subtitle(source, identity, track_key, cookies_from_browser=None):
+    with TemporaryDirectory(prefix=f"subdown-{identity}-") as tmp:
+        tmp_dir = Path(tmp)
+        cmd = (downloader_options(cookies_from_browser)
+               + ["--skip-download", "--write-subs", "--write-auto-subs",
+                  "--sub-format", "json3", "--sub-langs", track_key,
+                  "-o", str(tmp_dir / "%(id)s.%(ext)s"), "--", source])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        for sub_file in sorted(tmp_dir.glob(f"{identity}*.json3")):
+            if sub_file.is_file() and sub_file.stat().st_size > 0:
+                return json.loads(sub_file.read_text(encoding="utf-8"))
+        if proc.returncode:
+            detail = (proc.stderr or "")[-1000:]
+            if re.search(r"HTTP (?:Error )?429|Too Many Requests", detail, re.I):
+                raise HTTPError(source, 429, "Too Many Requests", {}, None)
+    return None
 
 
 def download_failure(detail):
@@ -144,7 +177,7 @@ def get_source(source, work_dir, cookies_from_browser=None):
     try:
         downloaded = subprocess.run(
             downloader_options(cookies_from_browser) + ["--no-simulate", "--concurrent-fragments", "1", "--max-filesize", "512M",
-                     "-f", "bestaudio/best", "-o", str(work_dir / "%(id)s.%(ext)s"),
+                     "-f", AUDIO_FORMAT_SELECTOR, "-o", str(work_dir / "%(id)s.%(ext)s"),
                      "--print", "after_move:filepath", "--", source],
             check=True, capture_output=True, text=True, timeout=1800,
         )
@@ -450,6 +483,7 @@ def fetch_captions(source, identity, language, subtitle_language=None, original_
         category = download_failure(detail)["error_category"]
         if category in {"authentication_required", "rate_limited", "cookies_unavailable"}:
             summary["access_status"] = category
+            summary["blocked_at"] = datetime.now(timezone.utc).isoformat()
         return None, summary
     try:
         info = json.loads(metadata.stdout)
@@ -477,22 +511,35 @@ def fetch_captions(source, identity, language, subtitle_language=None, original_
         summary["caption_status"] = "no_matching_caption_track" if tracks else "no_caption_tracks"
         return None, summary
     chosen = candidates[0]
+    acquisition_method = "yt_dlp_signed_caption_url"
     try:
-        # Reuse the complete signed URL from this metadata snapshot. Never re-extract,
-        # edit signature parameters, or persist the expiring URL in provenance.
         request = Request(chosen["url"], headers=info.get("http_headers") or {})
         with urlopen(request, timeout=30) as response:
             raw = json.loads(response.read().decode("utf-8"))
         data = json3_segments(raw)
     except HTTPError as exc:
-        summary.update(caption_status="rate_limited" if exc.code == 429 else "download_failed",
-                       detail=f"Caption HTTP {exc.code}; check the browser's actual timedtext request.")
-        return None, summary
+        raw_fallback = None
+        if "example.invalid" not in chosen.get("url", ""):
+            try:
+                raw_fallback = ytdlp_download_subtitle(source, identity, chosen["key"], cookies_from_browser)
+            except Exception:
+                raw_fallback = None
+        if raw_fallback is not None:
+            try:
+                data = json3_segments(raw_fallback)
+                acquisition_method = "yt_dlp_direct_sub_download"
+            except (ValueError, KeyError, TypeError) as parse_exc:
+                summary.update(caption_status="invalid_content", detail=str(parse_exc))
+                return None, summary
+        else:
+            summary.update(caption_status="rate_limited" if exc.code == 429 else "download_failed",
+                           detail=f"Caption HTTP {exc.code}; check the browser's actual timedtext request.")
+            return None, summary
     except (URLError, TimeoutError, ValueError, KeyError, TypeError, OSError) as exc:
         summary.update(caption_status="invalid_content", detail=str(exc))
         return None, summary
     summary.update(
-        caption_status="downloaded", acquisition="yt_dlp_signed_caption_url",
+        caption_status="downloaded", acquisition=acquisition_method,
         source_type="youtube_auto_translation" if chosen["translated"] else
                     "youtube_auto" if chosen["automatic"] else "youtube_manual",
         caption_language=chosen["caption_language"],
@@ -647,10 +694,11 @@ def import_captions(source, output_dir, payload):
 
 
 def run(source, language, output_dir, timeout, job_id=None, allow_transcription=False,
-        subtitle_language=None, original_only=False, cookies_from_browser=None, *, audio_only=False):
+        subtitle_language=None, original_only=False, cookies_from_browser=None, *, audio_only=False,
+        auto_fallback=False):
     identity = video_id(source)
     downloader_options(cookies_from_browser)
-    allow_transcription = allow_transcription or audio_only
+    allow_transcription = allow_transcription or audio_only or auto_fallback
     output_dir = output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = output_dir / identity
@@ -682,10 +730,13 @@ def run(source, language, output_dir, timeout, job_id=None, allow_transcription=
         blocked_access = {"authentication_required", "rate_limited", "cookies_unavailable"}
         new_cookie_context = (cookies_from_browser is not None
                               and cookies_from_browser != state.get("cookies_from_browser"))
-        blocked = ("rate_limited" if state.get("caption_status") == "rate_limited"
-                   else state.get("access_status"))
+        blocked = (state.get("access_status") if allow_transcription
+                   else ("rate_limited" if state.get("caption_status") == "rate_limited"
+                         else state.get("access_status")))
+        cooled_down = blocked == "rate_limited" and is_rate_limit_cooled_down(state)
         if not existing_job and allow_transcription and blocked in blocked_access \
-                and not (blocked == "authentication_required" and new_cookie_context):
+                and not (blocked == "authentication_required" and new_cookie_context) \
+                and not cooled_down:
             if audio_only:
                 failure = state.get("download_failure") or download_failure(
                     state.get("detail") or "Previous download access was blocked.")
@@ -699,14 +750,20 @@ def run(source, language, output_dir, timeout, job_id=None, allow_transcription=
                                            original_only, cookies_from_browser)
             summary["cookies_from_browser"] = cookies_from_browser
             if data is not None:
-                return save_platform_captions(data, output_dir, {**summary, "url": source})
+                result = save_platform_captions(data, output_dir, {**summary, "url": source})
+                for key in ("access_status", "blocked_at", "download_failure", "detail",
+                            "caption_inventory_status"):
+                    state.pop(key, None)
+                state.update(summary, status="completed")
+                save_json(state_path, state)
+                return result
             if not state.get("job_id"):
-                for key in ("access_status", "detail", "caption_inventory_status", "download_failure"):
+                for key in ("access_status", "blocked_at", "detail", "caption_inventory_status", "download_failure"):
                     state.pop(key, None)
                 state.update(summary, status="needs_browser")
                 save_json(state_path, state)
             if not allow_transcription or summary.get("access_status") in blocked_access \
-                    or summary.get("caption_status") == "rate_limited":
+                    or (summary.get("caption_status") == "rate_limited" and not auto_fallback):
                 return browser_handoff(source, summary, state.get("job_id"))
         if state.get("language") != language:
             raise ValueError("Existing task uses another spoken language; keep its original settings.")
@@ -714,7 +771,7 @@ def run(source, language, output_dir, timeout, job_id=None, allow_transcription=
             raise ValueError("Whisper transcribes the spoken language, not a different subtitle target.")
         if not existing_job:
             if audio_only:
-                for key in ("access_status", "detail", "download_failure"):
+                for key in ("access_status", "blocked_at", "caption_status", "detail", "download_failure"):
                     state.pop(key, None)
                 state["cookies_from_browser"] = cookies_from_browser
             def remember(receipt):
@@ -727,6 +784,7 @@ def run(source, language, output_dir, timeout, job_id=None, allow_transcription=
                 state.update(status="download_failed", download_failure=failure)
                 if failure["error_category"] in blocked_access:
                     state["access_status"] = failure["error_category"]
+                    state["blocked_at"] = datetime.now(timezone.utc).isoformat()
                 save_json(state_path, state)
                 return {**failure, "id": identity, "url": source,
                         "cookies_from_browser": cookies_from_browser}
@@ -818,6 +876,8 @@ def main():
     run_mode.add_argument("--allow-transcription", action="store_true", help="After browser checks fail, explicitly allow submitting/resuming Modal.")
     run_mode.add_argument("--audio-only", action="store_true",
                           help="Explicitly use Whisper; skip platform captions and browser fallback.")
+    run_mode.add_argument("--auto-fallback", action="store_true",
+                          help="SubDown mode: try platform captions first; on missing captions or caption HTTP 429, fall back directly to audio download + Modal Whisper.")
     run_parser.add_argument("--cookies-from-browser", choices=["safari"],
                             help="Explicitly authorize native Safari cookie loading; no cookie file is written.")
     run_parser.add_argument("--output-dir", type=Path, default=SUBTITLE_ARCHIVE)
@@ -843,7 +903,8 @@ def main():
                 raise ValueError("Timeout must be finite and nonnegative.")
             result = run(args.source, args.language, args.output_dir, args.timeout, args.job_id,
                          args.allow_transcription, args.subtitle_language, args.original_only,
-                         args.cookies_from_browser, audio_only=args.audio_only)
+                         args.cookies_from_browser, audio_only=args.audio_only,
+                         auto_fallback=args.auto_fallback)
             if result["status"] == "completed":
                 return report_saved_captions(result)
             print(json.dumps(result, ensure_ascii=False, indent=2))

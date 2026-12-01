@@ -538,6 +538,38 @@ class AuthorizedSafariCookies(unittest.TestCase):
             self.assertEqual(list(output.glob(f".{self.identity}-*")), [])
 
 
+
+    def test_subdown_auto_fallback_switches_to_whisper_on_caption_429(self):
+        info = {"id": self.identity, "duration": 10, "subtitles": {
+            "zh": [{"ext": "json3", "url": "https://example.invalid/caption?lang=zh"}],
+        }}
+        download = Mock(side_effect=HTTPError("https://example.invalid/caption", 429, "Too Many Requests", {}, None))
+        job_id = "79941e6e995d42dbb09bb5481f0b45af"
+        source = f"{self.identity}.m4a"
+        with TemporaryDirectory() as directory, \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(info), "")), \
+                patch.dict(api["fetch_captions"].__globals__, {"urlopen": download}), \
+                patch.dict(api["run"].__globals__, {
+                    "submit": lambda *a, **k: {"job_id": job_id, "call_id": "fc-1", "status": "queued"},
+                    "get_job": lambda key: {"source": source, "status": "completed", "language": "zh", "duration": 10},
+                    "result_parts": lambda key, kind: json.dumps({
+                        "source": source, "segments": [{"start": 0, "end": 2, "text": "SubDown 429 自动降级 Whisper"}],
+                    }),
+                    "cleanup_input": lambda job: {"status": "cleaned"},
+                }), redirect_stderr(StringIO()):
+            result = api["run"](self.url, "zh", Path(directory), 0, auto_fallback=True)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["provenance"]["source_type"], "modal_whisper")
+
+    def test_anonymous_downloader_options_include_subdown_android_web_client(self):
+        opts = api["downloader_options"](None)
+        self.assertIn("--extractor-args", opts)
+        self.assertIn("youtube:player_client=android,web", opts)
+        safari_opts = api["downloader_options"]("safari")
+        self.assertIn("--cookies-from-browser", safari_opts)
+        self.assertNotIn("youtube:player_client=android,web", safari_opts)
+
+
 class IndexedCaptionCompletion(unittest.TestCase):
     url = PlatformCaptionWorkflow.url
     capture = PlatformCaptionWorkflow.capture
